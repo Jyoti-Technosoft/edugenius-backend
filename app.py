@@ -985,9 +985,10 @@ def background_grader(attemptId, answers, question_map, userId, testTitle):
             if not q_details: continue
 
             q_type = (q_details.get("question_type") or "MCQ").upper()
+            has_options = bool(q_details.get("options"))
 
-            # SKIP MCQs (They are already graded)
-            if q_type == "MCQ":
+            # SKIP objective MCQs (already graded)
+            if q_type in ("MCQ", "MULTIPLE CHOICE", "TRUE_FALSE", "TRUE/FALSE") or (q_type == "FLASHCARD" and has_options):
                 continue
 
             # Process Descriptive / HTR
@@ -1119,14 +1120,36 @@ def submit_test():
             concept_analysis[conc]["total"] += 1
 
             q_type = (q_details.get("question_type") or "MCQ").upper()
+            opts = q_details.get("options") or {}
+            if isinstance(opts, str):
+                try:
+                    opts = json.loads(opts)
+                except Exception:
+                    opts = {}
 
-            if q_type == "MCQ":
+            is_objective = (
+                q_type in ("MCQ", "MULTIPLE CHOICE", "TRUE_FALSE", "TRUE/FALSE")
+                or (q_type == "FLASHCARD" and bool(opts))
+            )
+
+            if is_objective:
                 total_mcq += 1
-                # correct_ans = q_details.get("options", {}).get(q_details.get("answer", "")) or q_details.get("answer")
                 correct_ans = q_details.get("answer", "")
 
+                norm_user = normalize_answer(str(user_ans))
+                norm_correct = normalize_answer(str(correct_ans))
+                if str(user_ans).strip().lower() in ("", "not answered", "none", "null"):
+                    norm_user = ""
 
-                is_correct = (normalize_answer(str(user_ans)) == normalize_answer(str(correct_ans)))
+                # Support matching either option key ("(A)") or option text when key->text lookup exists
+                is_correct = False
+                if norm_user and norm_correct:
+                    if norm_user == norm_correct:
+                        is_correct = True
+                    elif isinstance(opts, dict) and str(correct_ans) in opts:
+                        is_correct = (norm_user == normalize_answer(str(opts[str(correct_ans)])))
+                    elif isinstance(opts, dict) and str(user_ans) in opts:
+                        is_correct = (normalize_answer(str(opts[str(user_ans)])) == norm_correct)
 
                 if is_correct:
                     total_correct += 1

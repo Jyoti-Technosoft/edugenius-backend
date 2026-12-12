@@ -268,19 +268,13 @@ def map_answer_to_option(normalized_answer: str, options: dict) -> str | None:
 
     norm = normalized_answer.strip().lower()
 
-    # (1) Simple letter only ("a", "b", etc.)
-    m = re.match(r'^([a-zA-Z])$', norm)
-    if m:
-        key = f"({m.group(1).upper()})"
-        if key in options:
-            return key
-
-    # (2) With brackets or dots: "(A)", "A.", etc.
+    # (1) & (2) Letter key with or without parentheses: "a", "(A)", "A."
     m = re.match(r'^\(?([a-zA-Z])\)?\.?$', norm)
     if m:
-        key = f"({m.group(1).upper()})"
-        if key in options:
-            return key
+        letter = m.group(1).upper()
+        for candidate in (f"({letter})", letter, f"{letter}.", f"{letter})"):
+            if candidate in (options or {}):
+                return candidate
 
     # (3) Check for match in text (e.g. "Paris" → "(B)")
     normalized_options = {}
@@ -388,11 +382,11 @@ def store_mcqs(userId, userName, title, description, mcqs, pdf_file, createdAt, 
         # Logic to distinguish between Flashcards (no options) and MCQs
         options = mcq.get("options", {}) or {}
 
-        if not options or len(options) == 0:
-            # It's a flashcard: the answer is the raw text itself
-            canonical_answer = raw_answer
-        elif is_invalid_answer(normalized):
+        if is_invalid_answer(normalized):
             canonical_answer = ""
+        elif not options or len(options) == 0:
+            # Descriptive / flashcard: keep the raw text answer
+            canonical_answer = raw_answer
         else:
             # It's an MCQ: map it to options (A, B, C...)
             parts = split_multi_answers(normalized)
@@ -408,6 +402,9 @@ def store_mcqs(userId, userName, title, description, mcqs, pdf_file, createdAt, 
 
         questionId = str(uuid.uuid4())
 
+        default_qtype = "MCQ" if (options and len(options) > 0) else "DESCRIPTIVE"
+        q_type = mcq.get("question_type") or default_qtype
+
         # --- 2. Added "difficulty" attribute to Question Payload ---
         q_meta = OrderedDict([
             ("questionId", questionId),
@@ -418,7 +415,7 @@ def store_mcqs(userId, userName, title, description, mcqs, pdf_file, createdAt, 
             ("passage", mcq.get("passage") or ""),
             ("options", json.dumps(options)),
             ("knowledge_base", str(mcq.get("knowledge_base", ""))),
-            ("question_type", mcq.get("question_type", "FLASHCARD")),
+            ("question_type", q_type),
             ("answer", canonical_answer),
             ("difficulty", mcq.get("difficulty", "medium")),
             ("documentIndex", i)
@@ -513,13 +510,21 @@ def fetch_mcqs(userId: str = None, generatedQAId: str = None, page: int = 1, lim
             exact=True
         ).count
 
-        # 3. Fetch all questions, then slice in memory
-        hits, next_page_offset = client.scroll(
-            collection_name=COLLECTION_QUESTIONS,
-            scroll_filter=filt,
-            limit=total_questions,
-            with_payload=True,
-        )
+        # 3. Fetch all questions in bounded pages (skip scroll when bank has 0 questions)
+        hits = []
+        if total_questions > 0:
+            next_page_offset = None
+            while True:
+                page_hits, next_page_offset = client.scroll(
+                    collection_name=COLLECTION_QUESTIONS,
+                    scroll_filter=filt,
+                    limit=min(500, total_questions),
+                    offset=next_page_offset,
+                    with_payload=True,
+                )
+                hits.extend(page_hits)
+                if next_page_offset is None:
+                    break
 
         all_mcqs = []
         for h in hits:
@@ -554,8 +559,11 @@ def fetch_mcqs(userId: str = None, generatedQAId: str = None, page: int = 1, lim
 
             all_mcqs.append(ordered_mcq)
 
-        # 4. Sort ALL questions by documentIndex
-        all_mcqs = sorted(all_mcqs, key=lambda x: int(x["documentIndex"]) if x.get("documentIndex") else float("inf"))
+        # 4. Sort ALL questions by documentIndex (preserve index 0!)
+        all_mcqs = sorted(
+            all_mcqs,
+            key=lambda x: int(x["documentIndex"]) if x.get("documentIndex") is not None else float("inf"),
+        )
 
         # 5. Slice for the requested page
         mcq_list = all_mcqs[offset:offset + limit]
@@ -1370,7 +1378,7 @@ def store_mcqs_for_manual_creation(user_id, user_name, title, description, mcqs,
         point = models.PointStruct(
             id=question_id,
             vector=q_vec,
-            payload=q_meta  # Directly passing dict/OrderedDict usually works with newer clients, or use your helper
+            payload=_to_payload_for_question(q_meta),
         )
         question_points.append(point)
 

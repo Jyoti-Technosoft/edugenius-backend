@@ -176,6 +176,127 @@ class TestBackendContracts(unittest.TestCase):
         for key in ("layout_latex", "yolo_layoutlm", "edugenius", "layoutlm_pdfparser", "feedback", "answer_validator", "try_answer", "ocr_htr", "flashcards"):
             self.assertIn(key, spaces)
 
+    def test_map_answer_to_option_supports_parenthesized_and_plain_keys(self):
+        self.assertEqual(vector_db.map_answer_to_option("a", {"(A)": "Paris", "(B)": "Rome"}), "(A)")
+        self.assertEqual(vector_db.map_answer_to_option("Paris", {"(A)": "Paris", "(B)": "Rome"}), "(A)")
+        self.assertEqual(vector_db.map_answer_to_option("B", {"A": "Paris", "B": "Rome"}), "B")
+
+    def test_store_mcqs_defaults_to_mcq_and_maps_answers(self):
+        stored = {}
+
+        def fake_upsert(collection_name, points, **kwargs):
+            stored.setdefault(collection_name, []).extend(points)
+
+        fake_raw = MagicMock()
+        fake_raw.upsert.side_effect = fake_upsert
+
+        mcqs = [
+            {
+                "question": "Capital of France?",
+                "options": {"(A)": "Paris", "(B)": "Rome"},
+                "answer": "Paris",
+            },
+            {
+                "question": "Explain gravity.",
+                "options": {},
+                "answer": "No answer",
+            },
+        ]
+        with patch.object(vector_db.client, "_get_client", return_value=fake_raw), \
+             patch.object(vector_db, "embed", return_value=[[0.1] * vector_db.VECTOR_DIM]):
+            qa_id, all_found = vector_db.store_mcqs(
+                "User1", "Alice", "Geo", "Desc", mcqs, "geo.pdf", "2026-12-12T00:00:00"
+            )
+
+        self.assertTrue(qa_id)
+        self.assertFalse(all_found)
+        q_points = stored[vector_db.COLLECTION_QUESTIONS]
+        self.assertEqual(q_points[0].payload["question_type"], "MCQ")
+        self.assertEqual(q_points[0].payload["answer"], "(A)")
+        self.assertEqual(q_points[1].payload["question_type"], "DESCRIPTIVE")
+        self.assertEqual(q_points[1].payload["answer"], "")
+
+    def test_fetch_mcqs_handles_empty_bank_and_preserves_index_zero(self):
+        fake_raw = MagicMock()
+        fake_raw.query_points.return_value = types.SimpleNamespace(
+            points=[types.SimpleNamespace(payload={"generatedQAId": "bank-1", "title": "Test"})]
+        )
+
+        # Empty bank (0 questions) must not call scroll(limit=0).
+        fake_raw.count.return_value = types.SimpleNamespace(count=0)
+        with patch.object(vector_db.client, "_get_client", return_value=fake_raw):
+            res_empty = vector_db.fetch_mcqs(generatedQAId="bank-1", page=1, limit=10)
+        fake_raw.scroll.assert_not_called()
+        self.assertEqual(res_empty[0]["metadata"]["mcqs"], [])
+
+        # Non-empty bank must sort documentIndex=0 first, before 1.
+        fake_raw.count.return_value = types.SimpleNamespace(count=2)
+        fake_raw.scroll.return_value = (
+            [
+                types.SimpleNamespace(payload={"questionId": "q2", "documentIndex": 1, "question": "Second"}),
+                types.SimpleNamespace(payload={"questionId": "q1", "documentIndex": 0, "question": "First"}),
+            ],
+            None,
+        )
+        with patch.object(vector_db.client, "_get_client", return_value=fake_raw):
+            res = vector_db.fetch_mcqs(generatedQAId="bank-1", page=1, limit=10)
+        ordered = [q["question"] for q in res[0]["metadata"]["mcqs"]]
+        self.assertEqual(ordered, ["First", "Second"])
+
+    def test_submit_test_grading_accuracy_and_legacy_flashcard_mcqs(self):
+        test_doc = {
+            "testId": "t-1",
+            "userId": "u1",
+            "questions": [
+                {
+                    "questionId": "q1",
+                    "question": "2+2?",
+                    "question_type": "MCQ",
+                    "options": {"(A)": "4", "(B)": "5"},
+                    "answer": "(A)",
+                },
+                {
+                    "questionId": "q2",
+                    "question": "Legacy stored MCQ?",
+                    "question_type": "FLASHCARD",
+                    "options": {"(A)": "Yes", "(B)": "No"},
+                    "answer": "(A)",
+                },
+                {
+                    "questionId": "q3",
+                    "question": "Missing answer blank check",
+                    "question_type": "MCQ",
+                    "options": {"(A)": "1", "(B)": "2"},
+                    "answer": "",
+                },
+            ],
+        }
+        backend_app.request.headers = {"Authorization": "Bearer fake"}
+        backend_app.request.json = {
+            "userId": "u1",
+            "testId": "t-1",
+            "testTitle": "Math",
+            "timeSpent": 30,
+            "totalTime": 10,
+            "answers": [
+                {"questionId": "q1", "your_answer": "4"},       # matches option text for (A)
+                {"questionId": "q2", "your_answer": "a"},       # legacy FLASHCARD w/ options graded as MCQ
+                {"questionId": "q3", "your_answer": ""},        # blank answer when key is empty must be False
+            ],
+        }
+        with patch.object(backend_app.auth, "verify_id_token", return_value={"uid": "u1"}), \
+             patch.object(backend_app, "fetch_test_by_testId", return_value=test_doc), \
+             patch.object(backend_app, "store_submitted_test", return_value=(True, "attempt-1")):
+            body, status = backend_app.submit_test()
+
+        self.assertEqual(status, 201)
+        self.assertEqual(body["grading_status"], "complete")
+        self.assertEqual(body["score"], 66.67)
+        by_id = {r["questionId"]: r for r in body["results"]}
+        self.assertTrue(by_id["q1"]["is_correct"])
+        self.assertTrue(by_id["q2"]["is_correct"])
+        self.assertFalse(by_id["q3"]["is_correct"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
