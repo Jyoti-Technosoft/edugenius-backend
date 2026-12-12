@@ -34,14 +34,20 @@ except Exception as e:
     print(f"[CRITICAL] Firebase initialization failed: {e}")
 
 
-from collections import Counter
 import pickle
+import random
+import threading
+import uuid
+from collections import Counter, OrderedDict
+from datetime import datetime
+from functools import wraps
 from typing import Dict, Any, Tuple, List
+
 from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
 from qdrant_client import QdrantClient, models
-import os
-import random
+from werkzeug.utils import secure_filename
+
 from gradio_api import latex_model, call_feeedback_api, get_grading_report, grade_student_answer, extract_text_from_image, check_huggingface_spaces
 
 
@@ -91,6 +97,33 @@ def require_auth(f):
     return decorated_function
 
 
+def _require_same_user(target_user_id):
+    """Return a 403 JSON response if target_user_id does not match the verified token UID (unless admin)."""
+    verified = str(getattr(request, "verified_uid", "") or "").strip().lower()
+    if is_admin(verified):
+        return None
+    if not target_user_id or str(target_user_id).strip().lower() != verified:
+        return jsonify({"error": "Forbidden", "message": "Access denied for this user."}), 403
+    return None
+
+
+def _require_point_access(collection_name, point_id, **kwargs):
+    """Return (error_response, payload) enforcing ownership/access rules via Qdrant."""
+    verified = str(getattr(request, "verified_uid", "") or "").strip().lower()
+    status, payload = authorize_point_access(
+        collection_name=collection_name,
+        point_id=point_id,
+        verified_uid=verified,
+        admin_uid=ADMIN_USER_ID,
+        **kwargs,
+    )
+    if status == "not_found":
+        return (jsonify({"error": "Resource not found"}), 404), None
+    if status == "forbidden":
+        return (jsonify({"error": "Forbidden", "message": "Access denied for this resource."}), 403), None
+    return None, payload
+
+
 """
 ===========================================================
 
@@ -103,8 +136,6 @@ MODEL OPTIONS
 app = Flask(__name__)
 
 CORS(app)
-
-from collections import OrderedDict
 
 """
 ====================================================================
@@ -119,24 +150,13 @@ from vector_db import (store_mcqs, fetch_mcqs, fetch_random_mcqs, store_test_ses
     update_single_question, delete_single_question, store_mcqs_for_manual_creation, delete_mcq_bank, \
     delete_submitted_test_by_id, delete_test_session_by_id, update_test_session, update_question_bank_metadata, \
     fetch_submitted_test_by_testId, delete_submitted_test_attempt, update_answer_flag_in_qdrant, normalize_answer, \
-    fetch_question_banks_metadata, fetch_question_context, client, COLLECTION_SUBMITTED, _extract_payload, add_subscription_record, \
+    fetch_question_banks_metadata, fetch_question_context, client, COLLECTION_MCQ, COLLECTION_TEST_SESSIONS, \
+    COLLECTION_SUBMITTED, COLLECTION_SOURCES, _extract_payload, add_subscription_record, \
     fetch_subscribed_questions, toggle_bank_public_status, fetch_public_marketplace, update_user_metadata_in_qdrant, fetch_community_marketplace, \
     initialize_bank_record, fetch_user_flashcards, store_source_material, delete_source_material, fetch_user_sources, fetch_full_source_text, \
-    update_question_result_in_db,finalize_submission_status, fetch_user_public_banks, search_marketplace_banks, get_system_hierarchy, process_and_store_flashcards, check_and_increment_generation, get_user_status, \
-    fetch_random_collection_questions, check_qdrant_connection)
-
-
-from werkzeug.utils import secure_filename
-
-from flask import Flask, request, jsonify, Response
-from werkzeug.utils import secure_filename
-
-import threading
-import uuid
-import json
-from flask import Flask, request, jsonify, Response
-from datetime import datetime
-from werkzeug.utils import secure_filename
+    update_question_result_in_db, finalize_submission_status, fetch_user_public_banks, search_marketplace_banks, get_system_hierarchy, process_and_store_flashcards, check_and_increment_generation, get_user_status, \
+    fetch_random_collection_questions, check_qdrant_connection, save_job_status, get_job_status, authorize_point_access, \
+    build_weak_practice_questions)
 
 
 def format_mcq(mcq):
@@ -242,9 +262,23 @@ def send_push_notification(user_id, title, body, data=None):
 
 
 
-# This acts as a temporary status tracker
-# In a real production app, use a database or Redis
+# In-memory cache backed by Qdrant COLLECTION_JOBS for multi-worker / restart durability.
 processing_tasks = {}
+
+
+def _set_job_status(job_id: str, payload: Dict[str, Any]):
+    processing_tasks[job_id] = payload
+    save_job_status(job_id, payload)
+
+
+def _get_job_status(job_id: str):
+    task = processing_tasks.get(job_id)
+    if task is not None:
+        return task
+    persisted = get_job_status(job_id)
+    if persisted is not None:
+        processing_tasks[job_id] = persisted
+    return persisted
 
 
 
@@ -262,10 +296,10 @@ def background_task(job_id, user_id, user_name, title, description, pdf_bytes, p
             for result in latex_model(pdf_bytes, pdf_name):
                 if result["type"] == "estimation":
                     print(f"[INFO] Estimation received for {job_id}")
-                    # Update the task status so your frontend GET endpoint can see it!
-                    processing_tasks[job_id].update({
+                    _set_job_status(job_id, {
+                        **(_get_job_status(job_id) or {}),
                         "status": "estimating",
-                        "metrics": result["data"] 
+                        "metrics": result["data"]
                     })
                     
                 elif result["type"] == "final":
@@ -278,8 +312,10 @@ def background_task(job_id, user_id, user_name, title, description, pdf_bytes, p
         except Exception as e:
             print("[ERROR] latex_model failed → switching to YOLO model fallback")
             print("Reason:", e)
-            # Update frontend that we are falling back to a slower method
-            processing_tasks[job_id]["status"] = "processing_fallback" 
+            _set_job_status(job_id, {
+                **(_get_job_status(job_id) or {}),
+                "status": "processing_fallback"
+            })
             final_data = call_yolo_api(pdf_bytes, pdf_name)
 
         if not final_data:
@@ -305,7 +341,7 @@ def background_task(job_id, user_id, user_name, title, description, pdf_bytes, p
         )
 
         # SAVE THE RESULT so the status endpoint can find it (Exactly as you had it)
-        processing_tasks[job_id] = {
+        _set_job_status(job_id, {
             "status": "completed",
             "generatedQAId": stored_id,
             "userId": user_id,
@@ -313,7 +349,7 @@ def background_task(job_id, user_id, user_name, title, description, pdf_bytes, p
             "fileName": pdf_name,
             "createdAt": createdAtTimestamp,
             "answerFound": all_have_answers
-        }
+        })
         print(f"[THREAD SUCCESS] Job {job_id} stored with id={stored_id}")
 
         # Send push notification (Exactly as you had it)
@@ -331,7 +367,7 @@ def background_task(job_id, user_id, user_name, title, description, pdf_bytes, p
     except Exception as e:
         print(f"[THREAD ERROR] Job {job_id} failed: {str(e)}")
         # Handle failures (Exactly as you had it)
-        processing_tasks[job_id] = {"status": "failed", "error": str(e)}
+        _set_job_status(job_id, {"status": "failed", "error": str(e)})
 
         send_push_notification(
             user_id=user_id,
@@ -366,6 +402,10 @@ def upload_pdf():
     if not all([user_id, title, description]):
         return jsonify({"error": "userId, title, description are required"}), 400
 
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
     # 🛑 👇 INSERT THE GENERATION GATE HERE 👇 🛑
     is_allowed, remaining = check_and_increment_generation(user_id)
     if not is_allowed:
@@ -383,7 +423,7 @@ def upload_pdf():
     job_id = str(uuid.uuid4())  # Unique ID for Flutter to track
 
     # Initialize the status
-    processing_tasks[job_id] = {"status": "processing"}
+    _set_job_status(job_id, {"status": "processing", "userId": user_id})
 
     # 🚀 START THREAD
     # We pass all the data the thread needs to finish the job
@@ -406,11 +446,16 @@ def upload_pdf():
 @app.route("/question-banks/status/<job_id>", methods=["GET"])
 @require_auth
 def get_status(job_id):
-    """Flutter will call this every 5-10 seconds to check if it's done."""
-    task = processing_tasks.get(job_id)
+    """Poll async PDF/image extraction status."""
+    task = _get_job_status(job_id)
 
     if not task:
         return jsonify({"error": "Job not found"}), 404
+
+    if task.get("userId"):
+        auth_err = _require_same_user(task.get("userId"))
+        if auth_err:
+            return auth_err
 
     return jsonify(task)
 
@@ -519,7 +564,7 @@ def background_image_task(job_id, user_id, user_name, title, description, image_
         )
 
         # Update the global task status so Flutter polling finds it
-        processing_tasks[job_id] = {
+        _set_job_status(job_id, {
             "status": "completed",
             "generatedQAId": stored_id,
             "userId": user_id,
@@ -527,7 +572,7 @@ def background_image_task(job_id, user_id, user_name, title, description, image_
             "fileCount": len(image_data_list),
             "createdAt": createdAtTimestamp,
             "answerFound": all_have_answers
-        }
+        })
         print(f"[THREAD SUCCESS] Image Job {job_id} stored with id={stored_id}")
 
         send_push_notification(
@@ -543,7 +588,7 @@ def background_image_task(job_id, user_id, user_name, title, description, image_
 
     except Exception as e:
         print(f"[THREAD ERROR] Image Job {job_id} failed: {str(e)}")
-        processing_tasks[job_id] = {"status": "failed", "error": str(e)}
+        _set_job_status(job_id, {"status": "failed", "error": str(e)})
 
         send_push_notification(
             user_id=user_id,
@@ -574,6 +619,10 @@ def upload_image():
     if not all([user_id, title, description]):
         return jsonify({"error": "userId, title, description are required"}), 400
 
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
     # 🛑 👇 INSERT THE GENERATION GATE HERE 👇 🛑
     is_allowed, remaining = check_and_increment_generation(user_id)
     if not is_allowed:
@@ -594,7 +643,7 @@ def upload_image():
         image_data_list.append((content, fname))
 
     job_id = str(uuid.uuid4())
-    processing_tasks[job_id] = {"status": "processing"}
+    _set_job_status(job_id, {"status": "processing", "userId": user_id})
 
     # START THREAD
     thread = threading.Thread(
@@ -625,6 +674,9 @@ def get_question_banks_by_user():
 
     # Normalize case like in store_mcqs
     userId = userId.strip().lower()
+    auth_err = _require_same_user(userId)
+    if auth_err:
+        return auth_err
 
     banks = fetch_question_banks_metadata(userId)
     if not banks:
@@ -637,6 +689,15 @@ def get_question_banks_by_user():
 @app.route("/question-banks/<generatedQAId>", methods=["GET"])
 @require_auth
 def get_question_bank_by_id(generatedQAId):
+    access_err, _ = _require_point_access(
+        COLLECTION_MCQ,
+        generatedQAId,
+        allow_public=True,
+        allow_subscribed=True,
+    )
+    if access_err:
+        return access_err
+
     page = request.args.get('page', default=1, type=int)
     limit = request.args.get('limit', default=10000, type=int)
 
@@ -673,6 +734,11 @@ def generate_test():
     # 🟢 NEW: Flexible validation clause
     if not generatedQAId and not collectionName:
         return jsonify({"error": "Either generatedQAId or collectionName is required"}), 400
+
+    if userId:
+        auth_err = _require_same_user(userId)
+        if auth_err:
+            return auth_err
 
     try:
         marks = int(marks)
@@ -808,6 +874,56 @@ def combined_test():
     }), 200
 
 
+@app.route("/tests/practice-weak", methods=["POST"])
+@require_auth
+def create_weak_practice_test():
+    """Generate a test session prioritizing the user's missed questions and weak subjects."""
+    data = request.get_json(silent=True) or {}
+    user_id = data.get("userId") or request.verified_uid
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
+    subject = data.get("subject")
+    test_title = data.get("testTitle") or (f"Weak Topics Practice: {subject}" if subject else "Smart Revision: Missed Questions")
+    try:
+        num_questions = int(data.get("num_questions", 10))
+        total_time = int(data.get("totalTime", max(10, num_questions * 2)))
+    except (ValueError, TypeError):
+        return jsonify({"error": "num_questions and totalTime must be integers"}), 400
+
+    practice = build_weak_practice_questions(user_id, num_questions=max(1, min(num_questions, 50)), subject=subject)
+    questions = practice.get("questions", [])
+    if not questions:
+        return jsonify({
+            "message": "No missed questions or owned weak-topic questions found yet.",
+            "questions": [],
+            "weak_subjects": practice.get("weak_subjects", []),
+        }), 200
+
+    final_mcqs = []
+    for idx, mcq in enumerate(questions):
+        mcq["testIndex"] = idx + 1
+        final_mcqs.append(mcq)
+
+    test_id = str(uuid.uuid4())
+    created_at = datetime.now().isoformat()
+    if not store_test_session(user_id, test_id, test_title, total_time, created_at, final_mcqs):
+        return jsonify({"error": "Failed to create practice test session"}), 500
+
+    return jsonify({
+        "message": "Practice test created",
+        "userId": user_id,
+        "testId": test_id,
+        "testTitle": test_title,
+        "totalTime": total_time,
+        "createdAt": created_at,
+        "wrong_questions_count": practice.get("wrong_questions_count", 0),
+        "weak_subjects": practice.get("weak_subjects", []),
+        "questions": final_mcqs,
+    }), 200
+
+
 @app.route("/tests/<testId>", methods=["GET"])
 @require_auth
 def testId(testId):
@@ -818,6 +934,9 @@ def testId(testId):
     test_data = fetch_test_by_testId(testId)
     if not test_data:
         return jsonify({"error": "Test  not found"}), 200
+    auth_err = _require_same_user(test_data.get("userId"))
+    if auth_err:
+        return auth_err
     for q in test_data.get("questions", []):
         q.pop("answer", None)
 
@@ -827,6 +946,9 @@ def testId(testId):
 @app.route("/paper-sets/user/<userId>", methods=["GET"])
 @require_auth
 def test_history_by_userId(userId):
+    auth_err = _require_same_user(userId)
+    if auth_err:
+        return auth_err
     test_history = test_sessions_by_userId(userId)
     if not test_history:
         return jsonify({"message": "No test sessions found"}), 200
@@ -951,6 +1073,10 @@ def submit_test():
 
         if not all([userId, testId]):
             return jsonify({"error": "Missing required fields"}), 400
+
+        auth_err = _require_same_user(userId)
+        if auth_err:
+            return auth_err
 
         submittedAt = datetime.now().isoformat()
 
@@ -1103,6 +1229,10 @@ def submitted_tests_history(userId):
     if not userId:
         return jsonify({"error": "userId is required"}), 400
 
+    auth_err = _require_same_user(userId)
+    if auth_err:
+        return auth_err
+
     submitted_tests = submitted_tests_by_userId(userId)
 
     if submitted_tests is None:
@@ -1128,6 +1258,11 @@ def get_single_submitted_test(testId):
     if not result:
         return jsonify({"message": "No submitted test found"}), 404
 
+    owner = result[0].get("userId") if isinstance(result, list) else result.get("userId")
+    auth_err = _require_same_user(owner)
+    if auth_err:
+        return auth_err
+
     return jsonify(result), 200
 
 
@@ -1148,6 +1283,10 @@ def edit_question_bank(generatedQAId):
     """
 
     # Step 1: Parse request JSON
+    access_err, _ = _require_point_access(COLLECTION_MCQ, generatedQAId)
+    if access_err:
+        return access_err
+
     payload = request.get_json(silent=True) or {}
 
     # Handle both dict and list payloads
@@ -1279,6 +1418,10 @@ def create_manual_question_bank():
     if not all([user_id, title, description]) or not isinstance(raw_mcqs, list):
         return jsonify({"error": "userId, title, description, and a list of 'questions' are required"}), 400
 
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
     if not raw_mcqs:
         return jsonify({"error": "Question bank must contain at least one question."}), 400
 
@@ -1339,6 +1482,10 @@ def delete_question_bank(generatedQAId):
     if not generatedQAId:
         return jsonify({"error": "generatedQAId is required"}), 400
 
+    access_err, _ = _require_point_access(COLLECTION_MCQ, generatedQAId)
+    if access_err:
+        return access_err
+
     # Assume this function handles the deletion from both the main
     # and the questions collection using the generatedQAId.
     success = delete_mcq_bank(generatedQAId)
@@ -1363,6 +1510,14 @@ def delete_submitted_test(testId):
     if not testId:
         return jsonify({"error": "testId is required"}), 400
 
+    existing_attempts = fetch_submitted_test_by_testId(testId)
+    if not existing_attempts:
+        return jsonify({"error": f"Failed to delete submitted test result '{testId}'. It may not exist."}), 404
+    owner = existing_attempts[0].get("userId") if isinstance(existing_attempts, list) else existing_attempts.get("userId")
+    auth_err = _require_same_user(owner)
+    if auth_err:
+        return auth_err
+
     success = delete_submitted_test_by_id(testId)
 
     if success:
@@ -1383,6 +1538,10 @@ def delete_test_session(testId):
     """
     if not testId:
         return jsonify({"error": "testId is required"}), 400
+
+    access_err, _ = _require_point_access(COLLECTION_TEST_SESSIONS, testId)
+    if access_err:
+        return access_err
 
     # Assume this function handles the deletion from test_sessions_collection
     success = delete_test_session_by_id(testId)
@@ -1405,6 +1564,10 @@ def delete_submitted_test_attempt_api(attemptId):
     """
     if not attemptId:
         return jsonify({"error": "attemptId is required"}), 400
+
+    access_err, _ = _require_point_access(COLLECTION_SUBMITTED, attemptId)
+    if access_err:
+        return access_err
 
     success = delete_submitted_test_attempt(attemptId)
     if not success:
@@ -1431,6 +1594,10 @@ def edit_paperset(testId):
     existing_record = fetch_test_by_testId(testId)
     if not existing_record:
         return jsonify({"error": f"Test session '{testId}' not found"}), 404
+
+    auth_err = _require_same_user(existing_record.get("userId"))
+    if auth_err:
+        return auth_err
 
     updated_data = existing_record.copy()
 
@@ -1586,6 +1753,10 @@ def grade_descriptive_questions(attemptId):
     Calculates partial credit based on suggested_mark and updates aggregate scores.
     """
     try:
+        access_err, payload = _require_point_access(COLLECTION_SUBMITTED, attemptId)
+        if access_err:
+            return access_err
+
         # Fetch the submission
         results = client.retrieve(
             collection_name=COLLECTION_SUBMITTED,
@@ -1696,13 +1867,12 @@ def grade_descriptive_questions(attemptId):
 @app.route("/admin/subscriptions/assign", methods=["POST"])
 @require_auth
 def assign_subscription():
-    data = request.json
-    admin_id = data.get("adminId")  # Use this to check permissions
+    if not is_admin(request.verified_uid):
+        return jsonify({"error": "Forbidden", "message": "Admin privileges required."}), 403
+
+    data = request.json or {}
     target_user_id = data.get("userId")
     qbank_id = data.get("generatedQAId")
-
-    # TODO: Add your logic here to check if admin_id has 'special permissions'
-    # if not is_admin(admin_id): return jsonify({"error": "Unauthorized"}), 403
 
     try:
         sub_id = add_subscription_record(target_user_id, qbank_id)
@@ -1719,6 +1889,10 @@ def get_my_subscribed_content():
     user_id = request.args.get("userId")
     if not user_id:
         return jsonify({"error": "userId required"}), 400
+
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
 
     questions = fetch_subscribed_questions(user_id)
     return jsonify({
@@ -1740,6 +1914,10 @@ def download_curated_bank():
     if not user_id or not qbank_id:
         return jsonify({"error": "Missing ID"}), 400
 
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
     try:
         # This adds the 'Subscription' record
         sub_id = add_subscription_record(user_id, qbank_id)
@@ -1752,10 +1930,9 @@ def download_curated_bank():
 @require_auth
 def publish_to_marketplace(generatedQAId):
     data = request.json or {}
-    admin_id = data.get("adminId")
     is_public = data.get("isPublic", True)
 
-    if not is_admin(admin_id):
+    if not is_admin(request.verified_uid):
         return jsonify({"error": "Unauthorized"}), 403
 
     success = toggle_bank_public_status(generatedQAId, is_public)
@@ -1788,6 +1965,10 @@ def api_update_username():
 
     if not user_id or not new_username:
         return jsonify({"error": "Missing data"}), 400
+
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
 
     # Start the heavy Qdrant update in the BACKGROUND
     # This allows the API to return 200 OK immediately
@@ -1835,6 +2016,10 @@ def init_question_bank():
 
     if not user_id:
         return jsonify({"error": "userId is required"}), 400
+
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
 
     # Use defaults as requested
     default_title = "Untitled"
@@ -1948,6 +2133,10 @@ def upload_source_material_endpoint():
     if not user_id or not raw_text:
         return jsonify({"error": "userId and text are required"}), 400
 
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
     if not title:
         title = "Untitled Source"
 
@@ -2029,6 +2218,10 @@ def list_user_sources():
     if not user_id:
         return jsonify({"error": "userId is required"}), 400
 
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
     sources = fetch_user_sources(user_id)
     return jsonify(sources), 200
 
@@ -2039,6 +2232,10 @@ def delete_source_endpoint(sourceId):
     """Deletes a source file and its associated text chunks."""
     if not sourceId:
         return jsonify({"error": "sourceId is required"}), 400
+
+    access_err, _ = _require_point_access(COLLECTION_SOURCES, sourceId)
+    if access_err:
+        return access_err
 
     success = delete_source_material(sourceId)
     if success:
@@ -2055,6 +2252,10 @@ def get_source_content(sourceId):
     """
     if not sourceId:
         return jsonify({"error": "sourceId is required"}), 400
+
+    access_err, _ = _require_point_access(COLLECTION_SOURCES, sourceId, allow_system=True)
+    if access_err:
+        return access_err
 
     # 1. Fetch text from Vector DB
     full_text = fetch_full_source_text(sourceId)
@@ -2140,6 +2341,10 @@ def update_fcm_token():
     if not user_id or not token:
         return jsonify({"error": "userId and fcmToken required"}), 400
 
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
     # Store this in Qdrant.
     # Since you don't have a dedicated Users collection yet, we can update
     # user metadata in a utility function or create a simple lookup.
@@ -2219,6 +2424,10 @@ def init_flashcard_deck():
     if not user_id:
         return jsonify({"error": "userId is required"}), 400
 
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
     try:
         # Pass 'FLASHCARD' as the record_type
         generated_qa_id = initialize_bank_record(
@@ -2254,6 +2463,10 @@ def get_user_flashcards():
     if not user_id:
         return jsonify({"error": "userId is required"}), 400
 
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
     try:
         # Call the helper function
         decks = fetch_user_flashcards(user_id)
@@ -2280,11 +2493,15 @@ def upload_flashcard_pdf():
     if not pdf_file or not all([user_id, title, description]):
         return jsonify({"error": "Missing required fields"}), 400
 
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
+
     # 2. Setup job tracking
     pdf_bytes = pdf_file.read()
     pdf_name = secure_filename(pdf_file.filename)
     job_id = str(uuid.uuid4())
-    processing_tasks[job_id] = {"status": "processing"}
+    _set_job_status(job_id, {"status": "processing", "userId": user_id})
 
     # 🚀 START FLASHCARD THREAD
     thread = threading.Thread(
@@ -2349,12 +2566,13 @@ def background_flashcard_pdf_task(job_id, user_id, user_name, title, description
 
         # After the "if stored_id:" block, replace the status update with:
         if stored_id:
-            processing_tasks[job_id] = {
+            _set_job_status(job_id, {
                 "status": "completed",
                 "generatedQAId": stored_id,
+                "userId": user_id,
                 "message": f"Successfully extracted {count} cards.",
                 "totalCards": count
-            }
+            })
             send_push_notification(
                 user_id=user_id,
                 title="Flashcards Ready! 🃏",
@@ -2366,10 +2584,11 @@ def background_flashcard_pdf_task(job_id, user_id, user_name, title, description
                 }
             )
         else:
-            processing_tasks[job_id] = {
+            _set_job_status(job_id, {
                 "status": "failed",
+                "userId": user_id,
                 "error": "No cards could be extracted from the document."
-            }
+            })
             send_push_notification(
                 user_id=user_id,
                 title="Flashcard Generation Failed ❌",
@@ -2381,7 +2600,7 @@ def background_flashcard_pdf_task(job_id, user_id, user_name, title, description
         print(f"[THREAD ERROR] {str(e)}")
         import traceback
         traceback.print_exc()
-        processing_tasks[job_id] = {"status": "failed", "error": str(e)}
+        _set_job_status(job_id, {"status": "failed", "error": str(e)})
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -2389,10 +2608,13 @@ def background_flashcard_pdf_task(job_id, user_id, user_name, title, description
 @app.route("/flashcards/status/<job_id>", methods=["GET"])
 @require_auth
 def get_flashcard_status(job_id):
-    # This looks up the status in your global processing_tasks dict
-    status = processing_tasks.get(job_id)
+    status = _get_job_status(job_id)
     if not status:
         return jsonify({"error": "Job not found"}), 404
+    if status.get("userId"):
+        auth_err = _require_same_user(status.get("userId"))
+        if auth_err:
+            return auth_err
     return jsonify(status), 200
 
 
@@ -2409,6 +2631,10 @@ def remove_subscription_api():
 
     if not user_id or not qbank_id:
         return jsonify({"error": "userId and generatedQAId are required"}), 400
+
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
 
     try:
         # We will define this function in vector_db.py next
@@ -2440,6 +2666,9 @@ def remove_subscription_api():
 @app.route("/user/status/<user_id>", methods=["GET"])
 @require_auth
 def user_status_endpoint(user_id):
+    auth_err = _require_same_user(user_id)
+    if auth_err:
+        return auth_err
     from vector_db import get_user_status
     status = get_user_status(user_id)
     return jsonify(status), 200

@@ -28,6 +28,7 @@ COLLECTION_SUBSCRIPTIONS = "user_subscriptions"
 COLLECTION_SOURCES = "source_materials_collection"
 COLLECTION_USERS = "users_collection"
 COLLECTION_SAVED_QUESTIONS = "saved_questions_collection"
+COLLECTION_JOBS = "jobs_collection"
 
 
 
@@ -69,6 +70,9 @@ COLLECTION_DEFINITIONS = (
     (COLLECTION_SAVED_QUESTIONS, (
         ("userId", models.PayloadSchemaType.KEYWORD),
         ("collectionName", models.PayloadSchemaType.KEYWORD),
+    )),
+    (COLLECTION_JOBS, (
+        ("jobId", models.PayloadSchemaType.KEYWORD),
     )),
 )
 
@@ -2909,6 +2913,242 @@ def fetch_random_collection_questions(userId: str, collectionName: str, num_ques
     except Exception as e:
         print(f"[ERROR] fetch_random_collection_questions failed: {e}")
         return []
+
+
+def save_job_status(job_id: str, status_data: Dict[str, Any]) -> bool:
+    """Persist async upload/extraction job state in Qdrant across worker restarts."""
+    try:
+        payload = {"jobId": job_id, "updatedAt": datetime.now().isoformat()}
+        for key, value in (status_data or {}).items():
+            if isinstance(value, (dict, list)):
+                payload[key] = json.dumps(value)
+            else:
+                payload[key] = value
+        point = models.PointStruct(
+            id=job_id,
+            vector=[0.0] * VECTOR_DIM,
+            payload=payload,
+        )
+        client.upsert(collection_name=COLLECTION_JOBS, points=[point])
+        return True
+    except Exception as e:
+        print(f"[WARN] save_job_status failed for {job_id}: {e}")
+        return False
+
+
+def get_job_status(job_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch persisted async job state from Qdrant by job_id."""
+    try:
+        points = client.retrieve(
+            collection_name=COLLECTION_JOBS,
+            ids=[job_id],
+            with_payload=True,
+            with_vectors=False,
+        )
+        if not points:
+            return None
+        payload = dict(_extract_payload(points[0]))
+        if isinstance(payload.get("metrics"), str):
+            try:
+                payload["metrics"] = json.loads(payload["metrics"])
+            except Exception:
+                pass
+        return payload
+    except Exception as e:
+        print(f"[WARN] get_job_status failed for {job_id}: {e}")
+        return None
+
+
+def authorize_point_access(
+    collection_name: str,
+    point_id: str,
+    verified_uid: str,
+    admin_uid: Optional[str] = None,
+    allow_public: bool = False,
+    allow_subscribed: bool = False,
+    allow_system: bool = False,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """
+    Verify whether verified_uid may access a Qdrant point by ID.
+    Returns ('ok' | 'not_found' | 'forbidden', payload).
+    """
+    try:
+        points = client.retrieve(
+            collection_name=collection_name,
+            ids=[point_id],
+            with_payload=True,
+            with_vectors=False,
+        )
+        if not points:
+            return "not_found", None
+
+        payload = _extract_payload(points[0])
+        uid_clean = str(verified_uid or "").strip().lower()
+        owner = str(payload.get("userId") or "").strip().lower()
+
+        if admin_uid and uid_clean == str(admin_uid).strip().lower():
+            return "ok", payload
+        if owner and owner == uid_clean:
+            return "ok", payload
+        if allow_public and payload.get("public") is True:
+            return "ok", payload
+        if allow_system and str(payload.get("category") or "").upper() == "SYSTEM":
+            return "ok", payload
+
+        if allow_subscribed:
+            subs = _normalize_scroll_result(
+                client.scroll(
+                    collection_name=COLLECTION_SUBSCRIPTIONS,
+                    scroll_filter=models.Filter(
+                        must=[
+                            models.FieldCondition(key="userId", match=models.MatchValue(value=uid_clean)),
+                            models.FieldCondition(key="generatedQAId", match=models.MatchValue(value=point_id)),
+                        ]
+                    ),
+                    limit=1,
+                    with_payload=False,
+                    with_vectors=False,
+                )
+            )
+            if subs:
+                return "ok", payload
+
+        return "forbidden", payload
+    except Exception as e:
+        print(f"[ERROR] authorize_point_access({collection_name}, {point_id}): {e}")
+        return "forbidden", None
+
+
+def _format_mcq_for_test(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize a stored question payload and shuffle its options for test delivery."""
+    mcq = dict(payload)
+    options = mcq.get("options", {})
+    if isinstance(options, str):
+        try:
+            options = json.loads(options)
+        except Exception:
+            options = {}
+    if isinstance(options, dict) and options:
+        items = list(options.items())
+        random.shuffle(items)
+        mcq["options"] = OrderedDict(items)
+    for key in ("predicted_subject", "predicted_concept"):
+        if isinstance(mcq.get(key), str):
+            try:
+                mcq[key] = json.loads(mcq[key])
+            except Exception:
+                pass
+    return mcq
+
+
+def build_weak_practice_questions(
+    userId: str,
+    num_questions: int = 10,
+    subject: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Build a practice set prioritizing questions the user previously answered incorrectly,
+    supplemented by questions from their weakest subjects if needed.
+    """
+    user_clean = str(userId).strip().lower()
+    target_subject = subject.strip().lower() if subject else None
+
+    attempts = _normalize_scroll_result(
+        client.scroll(
+            collection_name=COLLECTION_SUBMITTED,
+            scroll_filter=models.Filter(
+                must=[models.FieldCondition(key="userId", match=models.MatchValue(value=user_clean))]
+            ),
+            limit=200,
+            with_payload=True,
+            with_vectors=False,
+        )
+    )
+
+    wrong_ids = []
+    seen_wrong = set()
+    for point in attempts:
+        payload = _extract_payload(point)
+        details = payload.get("detailed_results", [])
+        if isinstance(details, str):
+            try:
+                details = json.loads(details)
+            except Exception:
+                details = []
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            qid = item.get("questionId") or item.get("id")
+            if qid and item.get("is_correct") is False and qid not in seen_wrong:
+                seen_wrong.add(qid)
+                wrong_ids.append(qid)
+
+    hydrated_wrong = []
+    weak_subject_counts = collections.Counter()
+    if wrong_ids:
+        retrieved = client.retrieve(
+            collection_name=COLLECTION_QUESTIONS,
+            ids=wrong_ids[:200],
+            with_payload=True,
+            with_vectors=False,
+        )
+        for pt in retrieved:
+            p = _extract_payload(pt)
+            subj = p.get("predicted_subject")
+            if isinstance(subj, str):
+                try:
+                    subj = json.loads(subj)
+                except Exception:
+                    subj = {}
+            label = subj.get("label") if isinstance(subj, dict) else None
+            if label:
+                weak_subject_counts[label] += 1
+            if target_subject and (not label or label.strip().lower() != target_subject):
+                continue
+            hydrated_wrong.append(_format_mcq_for_test(p))
+
+    random.shuffle(hydrated_wrong)
+    selected = hydrated_wrong[:num_questions]
+
+    # Supplement from the user's owned questions in their weak subject(s) if more are requested.
+    if len(selected) < num_questions:
+        existing_ids = {q.get("questionId") for q in selected if q.get("questionId")}
+        weak_labels = {target_subject} if target_subject else {lbl.lower() for lbl, _ in weak_subject_counts.most_common(3)}
+        owned = _normalize_scroll_result(
+            client.scroll(
+                collection_name=COLLECTION_QUESTIONS,
+                scroll_filter=models.Filter(
+                    must=[models.FieldCondition(key="userId", match=models.MatchValue(value=user_clean))]
+                ),
+                limit=500,
+                with_payload=True,
+                with_vectors=False,
+            )
+        )
+        extras = []
+        for pt in owned:
+            p = _extract_payload(pt)
+            qid = p.get("questionId")
+            if not qid or qid in existing_ids:
+                continue
+            subj = p.get("predicted_subject")
+            if isinstance(subj, str):
+                try:
+                    subj = json.loads(subj)
+                except Exception:
+                    subj = {}
+            label = subj.get("label", "").strip().lower() if isinstance(subj, dict) else ""
+            if weak_labels and label not in weak_labels:
+                continue
+            extras.append(_format_mcq_for_test(p))
+        random.shuffle(extras)
+        selected.extend(extras[: max(0, num_questions - len(selected))])
+
+    return {
+        "questions": selected,
+        "wrong_questions_count": len(hydrated_wrong),
+        "weak_subjects": [lbl for lbl, _ in weak_subject_counts.most_common(5)],
+    }
 
 
 if __name__ == "__main__":
