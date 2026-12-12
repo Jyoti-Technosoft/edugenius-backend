@@ -1,6 +1,8 @@
-import uuid,re
-import json,os
+import uuid, re
+import json, os
 import random
+import threading
+import time
 from collections import OrderedDict
 from datetime import datetime
 import collections
@@ -31,20 +33,70 @@ COLLECTION_SAVED_QUESTIONS = "saved_questions_collection"
 
 
 
+COLLECTION_DEFINITIONS = (
+    (COLLECTION_MCQ, (
+        ("generatedQAId", models.PayloadSchemaType.KEYWORD),
+        ("userId", models.PayloadSchemaType.KEYWORD),
+        ("public", models.PayloadSchemaType.BOOL),
+        ("type", models.PayloadSchemaType.KEYWORD),
+    )),
+    (COLLECTION_QUESTIONS, (
+        ("generatedQAId", models.PayloadSchemaType.KEYWORD),
+        ("userId", models.PayloadSchemaType.KEYWORD),
+        ("questionId", models.PayloadSchemaType.KEYWORD),
+    )),
+    (COLLECTION_SOURCES, (
+        ("type", models.PayloadSchemaType.KEYWORD),
+        ("userId", models.PayloadSchemaType.KEYWORD),
+        ("category", models.PayloadSchemaType.KEYWORD),
+        ("sourceId", models.PayloadSchemaType.KEYWORD),
+    )),
+    (COLLECTION_TEST_SESSIONS, (
+        ("userId", models.PayloadSchemaType.KEYWORD),
+        ("testId", models.PayloadSchemaType.KEYWORD),
+    )),
+    (COLLECTION_SUBMITTED, (
+        ("userId", models.PayloadSchemaType.KEYWORD),
+        ("testId", models.PayloadSchemaType.KEYWORD),
+    )),
+    (COLLECTION_SUBSCRIPTIONS, (
+        ("userId", models.PayloadSchemaType.KEYWORD),
+        ("generatedQAId", models.PayloadSchemaType.KEYWORD),
+    )),
+    (COLLECTION_USERS, (
+        ("userId", models.PayloadSchemaType.KEYWORD),
+    )),
+    (COLLECTION_SAVED_QUESTIONS, (
+        ("userId", models.PayloadSchemaType.KEYWORD),
+        ("collectionName", models.PayloadSchemaType.KEYWORD),
+    )),
+)
+
+
 class _LazyQdrantClient:
-    """Create the network client on first database access, not during Flask import."""
+    """Create the network client and ensure schema on first database access."""
 
     def __init__(self):
         self._client = None
+        self._collections_ensured = False
+        self._lock = threading.RLock()
 
-    def _get_client(self):
-        if self._client is None:
-            if not QDRANT_URL or QDRANT_URL.lower().startswith("your "):
-                raise RuntimeError("QDRANT_URL is missing or still a placeholder; configure it in edugenius-backend/.env.")
-            if not QDRANT_API_KEY or QDRANT_API_KEY.lower().startswith("your "):
-                raise RuntimeError("QDRANT_API_KEY is missing or still a placeholder; configure it in edugenius-backend/.env.")
-            self._client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY, timeout=TIMEOUT)
-        return self._client
+    def _get_client(self, ensure: bool = True):
+        with self._lock:
+            if self._client is None:
+                url = (QDRANT_URL or os.environ.get("QDRANT_URL") or "").strip()
+                api_key = (QDRANT_API_KEY or os.environ.get("QDRANT_API_KEY") or "").strip()
+                if not url or url.lower().startswith("your "):
+                    raise RuntimeError("QDRANT_URL is missing or still a placeholder; configure it in edugenius-backend/.env.")
+                if not api_key or api_key.lower().startswith("your "):
+                    raise RuntimeError("QDRANT_API_KEY is missing or still a placeholder; configure it in edugenius-backend/.env.")
+                self._client = QdrantClient(url=url, api_key=api_key, timeout=TIMEOUT)
+
+            if ensure and not self._collections_ensured:
+                if ensure_collections(self._client):
+                    self._collections_ensured = True
+
+            return self._client
 
     def __getattr__(self, name):
         return getattr(self._get_client(), name)
@@ -58,109 +110,74 @@ def _create_qdrant_client():
 client = _create_qdrant_client()
 _embedding_model = None
 
-def ensure_collections():
+
+def ensure_collections(qdrant_client=None) -> bool:
+    """Create any missing Qdrant collections and required payload indexes."""
     try:
-        # Try to connect and fetch existing collections
-        colls = client.get_collections().collections
-        existing = [c.name for c in colls]
+        raw_client = qdrant_client or client._get_client(ensure=False)
+        colls = raw_client.get_collections().collections
+        existing = {c.name for c in colls}
     except Exception as e:
         print("\n[ERROR] Could NOT connect to Qdrant Cloud during ensure_collections()")
         print("Reason:", str(e))
         print("Skipping collection creation to avoid crashing the backend.\n")
-        return  # ← Do NOT crash app
+        return False
 
     vector_params = models.VectorParams(size=VECTOR_DIM, distance=DISTANCE)
 
-    # ---- CREATE COLLECTIONS (new API) ----
-    if COLLECTION_MCQ not in existing:
-        client.create_collection(
-            collection_name=COLLECTION_MCQ,
-            vectors_config=vector_params
-        )
-
-    if COLLECTION_QUESTIONS not in existing:
-        client.create_collection(
-            collection_name=COLLECTION_QUESTIONS,
-            vectors_config=vector_params
-        )
-
-    if COLLECTION_SOURCES not in existing:
-        client.create_collection(
-            collection_name=COLLECTION_SOURCES,
-            vectors_config=vector_params
-        )
-
-    if COLLECTION_TEST_SESSIONS not in existing:
-        client.create_collection(
-            collection_name=COLLECTION_TEST_SESSIONS,
-            vectors_config=vector_params
-        )
-
-    if COLLECTION_SUBMITTED not in existing:
-        client.create_collection(
-            collection_name=COLLECTION_SUBMITTED,
-            vectors_config=vector_params
-        )
-
-    if COLLECTION_SUBSCRIPTIONS not in existing:
-        client.create_collection(
-            collection_name=COLLECTION_SUBSCRIPTIONS,
-            vectors_config=vector_params
-        )
-
-    if COLLECTION_USERS not in existing:
-        client.create_collection(
-            collection_name=COLLECTION_USERS,
-            vectors_config=vector_params
-        )
-
-    if COLLECTION_SAVED_QUESTIONS not in existing:
-        client.create_collection(
-            collection_name=COLLECTION_SAVED_QUESTIONS,
-            vectors_config=vector_params
-        )
-
-
-
-    # ---- ADD PAYLOAD INDEXES ----
-    def _safe_index(col, field, schema=models.PayloadSchemaType.KEYWORD):  # Added 'schema' with a default
+    def _safe_create_collection(name):
+        if name in existing:
+            return
         try:
-            client.create_payload_index(
+            raw_client.create_collection(
+                collection_name=name,
+                vectors_config=vector_params,
+            )
+            existing.add(name)
+        except Exception as e:
+            if "already exists" not in str(e).lower() and "409" not in str(e):
+                raise
+
+    def _safe_index(col, field, schema=models.PayloadSchemaType.KEYWORD):
+        try:
+            raw_client.create_payload_index(
                 collection_name=col,
                 field_name=field,
-                field_schema=schema  # Use the passed schema here
+                field_schema=schema,
             )
         except Exception as e:
-            print(f"[DEBUG] Index already exists or error for {field}: {e}")
-            pass
+            print(f"[DEBUG] Index already exists or error for {col}.{field}: {e}")
 
-    _safe_index(COLLECTION_MCQ, "generatedQAId")
-    _safe_index(COLLECTION_MCQ, "userId")
+    for collection_name, indexes in COLLECTION_DEFINITIONS:
+        _safe_create_collection(collection_name)
+        for field_name, field_schema in indexes:
+            _safe_index(collection_name, field_name, field_schema)
 
-    # Add this line with your other _safe_index calls (around line 76):
-    _safe_index(COLLECTION_MCQ, "public", models.PayloadSchemaType.BOOL)
+    return True
 
 
-    _safe_index(COLLECTION_QUESTIONS, "generatedQAId")
-    _safe_index(COLLECTION_QUESTIONS, "userId")
-    _safe_index(COLLECTION_QUESTIONS, "questionId")
-
-    _safe_index(COLLECTION_TEST_SESSIONS, "userId")
-    _safe_index(COLLECTION_TEST_SESSIONS, "testId")
-
-    _safe_index(COLLECTION_SUBMITTED, "userId")
-    _safe_index(COLLECTION_SUBMITTED, "testId")
-
-    # Add index for fast lookup by User ID
-    _safe_index(COLLECTION_SUBSCRIPTIONS, "userId")
-    _safe_index(COLLECTION_SUBSCRIPTIONS, "generatedQAId")
-
-    _safe_index(COLLECTION_SOURCES, "type", models.PayloadSchemaType.KEYWORD)
-    _safe_index(COLLECTION_USERS, "userId")
-
-    # Add payload index lookups for high scannability
-    _safe_index(COLLECTION_SAVED_QUESTIONS, "userId")
-    _safe_index(COLLECTION_SAVED_QUESTIONS, "collectionName")
+def check_qdrant_connection() -> Dict[str, Any]:
+    """Verify Qdrant connectivity, ensure collections exist, and report status."""
+    start = time.perf_counter()
+    try:
+        raw_client = client._get_client(ensure=True)
+        collections = [c.name for c in raw_client.get_collections().collections]
+        required = [name for name, _ in COLLECTION_DEFINITIONS]
+        missing = [name for name in required if name not in collections]
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        return {
+            "connected": True,
+            "latency_ms": latency_ms,
+            "collections": collections,
+            "missing_collections": missing,
+        }
+    except Exception as e:
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        return {
+            "connected": False,
+            "latency_ms": latency_ms,
+            "error": str(e),
+        }
 
 
 
@@ -2079,29 +2096,8 @@ def fetch_user_flashcards(user_id):
 # vector_db.py
 
 def create_indexes():
-    """
-    Creates the necessary indices for filtering in Qdrant.
-    Run this ONCE to fix the "Index required" error.
-    """
-    try:
-        # 1. Index the 'type' field (Crucial for your error)
-        client.create_payload_index(
-            collection_name=COLLECTION_MCQ,
-            field_name="type",
-            field_schema="keyword"  # 'keyword' is used for exact string matching
-        )
-        print("Index for 'type' created.")
-
-        # 2. Index the 'userId' field (Good practice, speeds up user queries)
-        client.create_payload_index(
-            collection_name=COLLECTION_MCQ,
-            field_name="userId",
-            field_schema="keyword"
-        )
-        print("Index for 'userId' created.")
-
-    except Exception as e:
-        print(f"Index creation skipped or failed (might already exist): {e}")
+    """Ensure all required Qdrant collections and payload indexes exist."""
+    ensure_collections()
 
 
 

@@ -123,7 +123,7 @@ from vector_db import (store_mcqs, fetch_mcqs, fetch_random_mcqs, store_test_ses
     fetch_subscribed_questions, toggle_bank_public_status, fetch_public_marketplace, update_user_metadata_in_qdrant, fetch_community_marketplace, \
     initialize_bank_record, fetch_user_flashcards, store_source_material, delete_source_material, fetch_user_sources, fetch_full_source_text, \
     update_question_result_in_db,finalize_submission_status, fetch_user_public_banks, search_marketplace_banks, get_system_hierarchy, process_and_store_flashcards, check_and_increment_generation, get_user_status, \
-    fetch_random_collection_questions)
+    fetch_random_collection_questions, check_qdrant_connection)
 
 
 from werkzeug.utils import secure_filename
@@ -2537,6 +2537,17 @@ def api_remove_bookmark(question_id):
         return jsonify({"message": "Bookmark mapping trace dropped successfully."}), 200
     return jsonify({"error": "Failed to safely adjust cloud asset points."}), 500
 
+
+
+@app.route("/health", methods=["GET"])
+def health_check():
+    """Report backend readiness and verify the Qdrant connection."""
+    qdrant_status = check_qdrant_connection()
+    if not qdrant_status.get("connected"):
+        return jsonify({"status": "error", "qdrant": qdrant_status}), 503
+    if qdrant_status.get("missing_collections"):
+        return jsonify({"status": "degraded", "qdrant": qdrant_status}), 503
+    return jsonify({"status": "ok", "qdrant": qdrant_status}), 200
 
 
 if __name__ == '__main__':

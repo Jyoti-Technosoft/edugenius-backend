@@ -6,15 +6,33 @@ import os, io, json, base64, datetime
 # -----------------------------------------------------------
 
 
+def _get_env_path():
+    """Resolve .env next to this module, falling back to the working directory."""
+    module_env = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if os.path.exists(module_env):
+        return module_env
+    return ".env"
+
+
 def load_env():
-    if os.path.exists(".env"):
-        with open(".env") as f:
-            for line in f:
-                if "=" in line:
-                    k, v = line.strip().split("=", 1)
-                    os.environ[k] = v
-    else:
+    env_path = _get_env_path()
+    if not os.path.exists(env_path):
         print("⚠️ .env file not found.")
+        return
+
+    with open(env_path, encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            if k:
+                # Preserve environment variables injected by Render/hosting over local .env defaults.
+                os.environ.setdefault(k, v)
 
 
 load_env()
