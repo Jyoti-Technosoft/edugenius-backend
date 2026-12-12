@@ -5,10 +5,164 @@
 
 import os,tempfile
 import json
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, Tuple
+from urllib import error as urllib_error, request as urllib_request
 from gradio_client import Client, handle_file
 from drive_uploader import load_env
 import time
+
+
+def _space_to_url_and_id(space_ref: str) -> Tuple[str, str]:
+    """Normalize a Hugging Face Space repo ID or .hf.space URL into (base_url, space_id)."""
+    ref = (space_ref or "").strip().rstrip("/")
+    if ref.startswith("http://") or ref.startswith("https://"):
+        host = ref.split("://", 1)[1].split("/", 1)[0]
+        subdomain = host.split(".")[0]
+        if "-" in subdomain:
+            owner, repo = subdomain.split("-", 1)
+            return ref, f"{owner}/{repo}"
+        return ref, ""
+
+    if "/" in ref:
+        owner, repo = ref.split("/", 1)
+        slug = f"{owner}-{repo}".lower().replace("_", "-")
+        return f"https://{slug}.hf.space", ref
+
+    return ref, ""
+
+
+DEFAULT_MONITORED_SPACES = (
+    ("layout_latex", "heerjtdev/layout_latex"),
+    ("yolo_layoutlm", "heerjtdev/yolo_layoutlm"),
+    ("edugenius", "heerjtdev/edugenius"),
+    ("layoutlm_pdfparser", "heerjtdev/LayoutLM-pdfparser"),
+    ("feedback", "heerjtdev/feeedback"),
+    ("answer_validator", "heerjtdev/answer_validator"),
+    ("try_answer", "https://heerjtdev-try-answer.hf.space"),
+    ("ocr_htr", "iammraat/laststraw"),
+    ("flashcards", "iammraat/flashcards"),
+)
+
+
+def _get_monitored_spaces() -> Dict[str, str]:
+    """Return all active Hugging Face Spaces, including any HF_SPACE* env vars, deduplicated by URL."""
+    load_env()
+
+    spaces: Dict[str, str] = {}
+    seen_urls = set()
+
+    def _add_space(name: str, ref: str):
+        cleaned = (ref or "").strip()
+        if not cleaned or cleaned.lower().startswith(("enter ", "enger ")):
+            return
+        base_url, _ = _space_to_url_and_id(cleaned)
+        dedupe_key = base_url.lower()
+        if dedupe_key in seen_urls:
+            return
+        seen_urls.add(dedupe_key)
+        spaces[name] = cleaned
+
+    for name, ref in DEFAULT_MONITORED_SPACES:
+        _add_space(name, ref)
+
+    # Pick up any additional Spaces configured via HF_SPACE* env vars without shadowing defaults.
+    for env_key in sorted(os.environ):
+        if env_key.startswith("HF_SPACE") and env_key != "HF_SPACE_TOKEN":
+            _add_space(env_key.lower(), os.environ.get(env_key, ""))
+
+    return spaces
+
+
+def _fetch_space_runtime_stage(space_id: str, headers: Dict[str, str], timeout: float) -> str:
+    """Query Hugging Face Hub API for the Space runtime stage (e.g. RUNNING, SLEEPING)."""
+    if not space_id:
+        return "UNKNOWN"
+    runtime_url = f"https://huggingface.co/api/spaces/{space_id}/runtime"
+    req = urllib_request.Request(runtime_url, headers=headers, method="GET")
+    try:
+        with urllib_request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return str(data.get("stage") or "UNKNOWN")
+    except Exception:
+        return "UNKNOWN"
+
+
+def _check_single_space(name: str, space_ref: str, timeout: float = 5.0) -> Tuple[str, Dict[str, Any]]:
+    """Ping a Hugging Face Space to wake it if sleeping and verify Gradio API readiness."""
+    base_url, space_id = _space_to_url_and_id(space_ref)
+    hf_token = (os.environ.get("HF_SPACE_TOKEN") or "").strip()
+    headers = {"User-Agent": "Praksis-HealthCheck/1.0"}
+    if hf_token and not hf_token.lower().startswith("enger ") and not hf_token.lower().startswith("enter "):
+        headers["Authorization"] = f"Bearer {hf_token}"
+
+    start = time.perf_counter()
+    last_status = None
+    last_error = None
+
+    for path in ("/gradio_api/info", "/info"):
+        req = urllib_request.Request(f"{base_url}{path}", headers=headers, method="GET")
+        try:
+            with urllib_request.urlopen(req, timeout=timeout) as resp:
+                last_status = resp.status
+                content_type = resp.headers.get("Content-Type", "")
+                body = resp.read().decode("utf-8", errors="ignore")
+                if resp.status == 200 and "json" in content_type.lower():
+                    parsed = json.loads(body)
+                    if isinstance(parsed, dict):
+                        return name, {
+                            "online": True,
+                            "stage": "RUNNING",
+                            "url": base_url,
+                            "status_code": resp.status,
+                            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+                        }
+                # Non-JSON 200 typically means HF proxy returned the Space wake/loading page.
+                last_error = "Space returned non-JSON response (may be waking or building)"
+                break
+        except urllib_error.HTTPError as e:
+            last_status = e.code
+            if e.code == 404 and path == "/gradio_api/info":
+                continue
+            last_error = f"HTTP {e.code}"
+            break
+        except Exception as e:
+            last_error = str(e)
+            break
+
+    stage = _fetch_space_runtime_stage(space_id, headers, min(timeout, 3.0))
+    return name, {
+        "online": False,
+        "stage": stage,
+        "url": base_url,
+        "status_code": last_status,
+        "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+        "error": last_error or "Space unavailable",
+    }
+
+
+def check_huggingface_spaces(timeout: float = 5.0) -> Dict[str, Any]:
+    """Ping all configured Hugging Face Spaces in parallel and aggregate readiness."""
+    spaces = _get_monitored_spaces()
+    results: Dict[str, Dict[str, Any]] = {}
+
+    with ThreadPoolExecutor(max_workers=max(1, len(spaces))) as executor:
+        futures = [
+            executor.submit(_check_single_space, name, ref, timeout)
+            for name, ref in spaces.items()
+        ]
+        for future in futures:
+            name, info = future.result()
+            results[name] = info
+
+    online_count = sum(1 for info in results.values() if info.get("online"))
+    total_count = len(results)
+    return {
+        "all_online": online_count == total_count,
+        "online_count": online_count,
+        "total_count": total_count,
+        "spaces": results,
+    }
 
 
 

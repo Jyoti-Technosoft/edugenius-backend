@@ -42,7 +42,7 @@ from flask_cors import CORS
 from qdrant_client import QdrantClient, models
 import os
 import random
-from gradio_api import latex_model, call_feeedback_api, get_grading_report, grade_student_answer, extract_text_from_image
+from gradio_api import latex_model, call_feeedback_api, get_grading_report, grade_student_answer, extract_text_from_image, check_huggingface_spaces
 
 
 
@@ -2541,13 +2541,33 @@ def api_remove_bookmark(question_id):
 
 @app.route("/health", methods=["GET"])
 def health_check():
-    """Report backend readiness and verify the Qdrant connection."""
+    """Report backend readiness, verify Qdrant, and ping/wake Hugging Face Spaces."""
+    include_models = request.args.get("models", "true").strip().lower() not in ("0", "false", "no")
+    strict = request.args.get("strict", "false").strip().lower() in ("1", "true", "yes")
+
     qdrant_status = check_qdrant_connection()
+    models_status = check_huggingface_spaces() if include_models else None
+
+    response_body = {
+        "status": "ok",
+        "qdrant": qdrant_status,
+    }
+    if models_status is not None:
+        response_body["models"] = models_status
+
     if not qdrant_status.get("connected"):
-        return jsonify({"status": "error", "qdrant": qdrant_status}), 503
+        response_body["status"] = "error"
+        return jsonify(response_body), 503
+
     if qdrant_status.get("missing_collections"):
-        return jsonify({"status": "degraded", "qdrant": qdrant_status}), 503
-    return jsonify({"status": "ok", "qdrant": qdrant_status}), 200
+        response_body["status"] = "degraded"
+        return jsonify(response_body), 503
+
+    if models_status is not None and not models_status.get("all_online"):
+        response_body["status"] = "degraded"
+        return jsonify(response_body), (503 if strict else 200)
+
+    return jsonify(response_body), 200
 
 
 if __name__ == '__main__':
