@@ -1868,6 +1868,7 @@ def init_question_bank():
 
 
 @app.route("/grade-single-answer", methods=["POST"])
+@require_auth
 def grade_single_answer():
     """
     Stateless grading endpoint.
@@ -2071,6 +2072,7 @@ def get_source_content(sourceId):
 
 
 @app.route("/htr", methods=["POST"])
+@require_auth
 def handwritten_text_recognition():
     """
     Receives an image file, sends it to the LastStraw Space,
